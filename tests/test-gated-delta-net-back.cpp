@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 
 static const double GATE = 1e-4;
@@ -47,6 +48,44 @@ static bool load(const std::string & path, fixture & f) {
         if (fread(f.a[i].data(), sizeof(double), sz[i], fp) != sz[i]) { fclose(fp); return false; }
     }
     fclose(fp);
+    return true;
+}
+
+// the gate1/T* folders of the Flash LoRA gradient oracle: raw q k v g beta s0 dO (.f32) and
+// o dq dk dv dg dbeta (.f64) next to a meta.json; the layouts match the .bin fixtures
+static bool load_oracle(const std::string & dir, fixture & f) {
+    auto slurp = [](const std::string & path, size_t esz, size_t count, void * dst) {
+        FILE * fp = fopen(path.c_str(), "rb");
+        if (!fp) return false;
+        const bool ok = fread(dst, esz, count, fp) == count;
+        fclose(fp);
+        return ok;
+    };
+    std::string meta(4096, '\0');
+    FILE * fp = fopen((dir + "/meta.json").c_str(), "rb");
+    if (!fp) return false;
+    meta.resize(fread(&meta[0], 1, meta.size(), fp));
+    fclose(fp);
+    auto geti = [&](const char * key) {
+        const size_t p = meta.find(std::string("\"") + key + "\":");
+        return p == std::string::npos ? (int64_t) 0 : (int64_t) atoll(meta.c_str() + p + strlen(key) + 3);
+    };
+    f.S = geti("S_v"); f.H = geti("H"); f.T = geti("T"); f.B = 1;
+    if (f.S <= 0 || f.H <= 0 || f.T <= 0) return false;
+    const size_t n = f.S * f.H * f.T, m = f.H * f.T;
+    const size_t sz[13] = { n, n, n, m, m, (size_t) (f.S * f.S * f.H), n, n, n, n, n, m, m };
+    const char * files[13] = { "q.f32", "k.f32", "v.f32", "g.f32", "beta.f32", "s0.f32", "dO.f32",
+                               "o.f64", "dq.f64", "dk.f64", "dv.f64", "dg.f64", "dbeta.f64" };
+    for (int i = 0; i < 13; ++i) {
+        f.a[i].resize(sz[i]);
+        if (i < 7) {
+            std::vector<float> t(sz[i]);
+            if (!slurp(dir + "/" + files[i], sizeof(float), sz[i], t.data())) return false;
+            f.a[i].assign(t.begin(), t.end());
+        } else if (!slurp(dir + "/" + files[i], sizeof(double), sz[i], f.a[i].data())) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -170,18 +209,26 @@ int main(int argc, char ** argv) {
     for (const auto & e : std::filesystem::directory_iterator(dir)) {
         const std::string n = e.path().filename().string();
         if (n.rfind("gdnb_", 0) == 0 && e.path().extension() == ".bin") files.push_back(n);
+        if (e.is_directory() && n.size() > 1 && n[0] == 'T' && std::isdigit((unsigned char) n[1])) files.push_back(n);
     }
-    if (files.empty()) { fprintf(stderr, "no gdnb_*.bin fixtures in %s\n", dir.c_str()); return 2; }
+    if (files.empty()) { fprintf(stderr, "no gdnb_*.bin files or T* folders in %s\n", dir.c_str()); return 2; }
     std::sort(files.begin(), files.end());
 
     ggml_backend_load_all();
     ggml_backend_t be  = make_backend(backend, threads);
     ggml_backend_t be1 = make_backend(backend, 1);
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    ggml_backend_cpu_set_n_threads(cpu, threads);
     printf("backend %s, threads %d, gate %.0e\n", ggml_backend_name(be), threads, GATE);
 
     for (const auto & fn : files) {
         fixture f;
-        if (!load(dir + "/" + fn, f)) { fprintf(stderr, "bad fixture %s\n", fn.c_str()); return 2; }
+        const bool ok_load = std::filesystem::is_directory(dir + "/" + fn) ? load_oracle(dir + "/" + fn, f) : load(dir + "/" + fn, f);
+        if (!ok_load) { fprintf(stderr, "bad fixture %s\n", fn.c_str()); return 2; }
+        if (!ggml_backend_is_cpu(be) && (f.S % 32 != 0 || f.S > 1024)) {
+            printf("%s: S_v=%lld is outside the CUDA kernel's range (multiple of 32, <= 1024), skipped\n", fn.c_str(), (long long) f.S);
+            continue;
+        }
         printf("%s (S_v=%lld H=%lld T=%lld B=%lld)\n", fn.c_str(), (long long) f.S, (long long) f.H, (long long) f.T, (long long) f.B);
 
         run_out d = run_direct(f, be);
@@ -196,9 +243,23 @@ int main(int argc, char ** argv) {
 
         run_out d2 = run_direct(f, be);
         run_out d1 = run_direct(f, be1);
-        const bool same = d.packed == d2.packed && d.packed == d1.packed;
+        // memcmp, not ==: float equality treats +0 and -0 as the same
+        const bool same = d.packed.size() == d2.packed.size() && d.packed.size() == d1.packed.size() &&
+                          !memcmp(d.packed.data(), d2.packed.data(), d.packed.size() * sizeof(float)) &&
+                          !memcmp(d.packed.data(), d1.packed.data(), d.packed.size() * sizeof(float));
         printf("  bit-identical across 2 runs and 1 vs %d threads: %s\n", threads, same ? "yes" : "NO");
         g_ok = g_ok && same;
+
+        if (!ggml_backend_is_cpu(be)) {
+            // this backend against the CPU reference kernel
+            run_out c = run_direct(f, cpu);
+            const std::vector<double> ref(c.packed.begin(), c.packed.end());
+            check("vs cpu", "dq", p, std::vector<double>(ref.begin(), ref.begin() + n));
+            check("vs cpu", "dk", p + n, std::vector<double>(ref.begin() + n, ref.begin() + 2 * n));
+            check("vs cpu", "dv", p + 2 * n, std::vector<double>(ref.begin() + 2 * n, ref.begin() + 3 * n));
+            check("vs cpu", "dg", p + 3 * n, std::vector<double>(ref.begin() + 3 * n, ref.begin() + 3 * n + m));
+            check("vs cpu", "dbeta", p + 3 * n + m, std::vector<double>(ref.begin() + 3 * n + m, ref.end()));
+        }
 
         run_out a = run_autodiff(f, be);
         check("autodiff", "dq", a.grads[0].data(), f.a[DQ]);
@@ -213,5 +274,6 @@ int main(int argc, char ** argv) {
     printf("%s\n", g_ok ? "PASS" : "FAIL");
     ggml_backend_free(be);
     ggml_backend_free(be1);
+    ggml_backend_free(cpu);
     return g_ok ? 0 : 1;
 }
