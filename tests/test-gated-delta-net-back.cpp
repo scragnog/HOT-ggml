@@ -120,7 +120,18 @@ static ggml_backend_t make_backend(const std::string & name, int threads) {
     return be;
 }
 
-static run_out run_direct(const fixture & f, ggml_backend_t be) {
+static bool backend_supports(const fixture & f, ggml_backend_t be) {
+    ggml_init_params ip = { ggml_tensor_overhead() * 32, nullptr, true };
+    ggml_context_ptr ctx(ggml_init(ip));
+    const int64_t S = f.S, H = f.H, T = f.T, B = f.B;
+    auto * q  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, S, H, T, B);
+    auto * g  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 1, H, T, B);
+    auto * st = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, S, S, H, B);
+    return ggml_backend_supports_op(be, ggml_gated_delta_net_back(ctx.get(), q, q, q, g, g, st, q));
+}
+
+// with_forward = false builds only the backward op (the forward kernel has its own limits, e.g. n_seqs on grid Y)
+static run_out run_direct(const fixture & f, ggml_backend_t be, bool with_forward = true) {
     ggml_init_params ip = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
     ggml_context_ptr ctx(ggml_init(ip));
     const int64_t S = f.S, H = f.H, T = f.T, B = f.B;
@@ -134,7 +145,7 @@ static run_out run_direct(const fixture & f, ggml_backend_t be) {
     auto * fw = ggml_gated_delta_net(ctx.get(), q, k, v, g, be_, st, 1);
     auto * bk = ggml_gated_delta_net_back(ctx.get(), q, k, v, g, be_, st, dO);
     ggml_cgraph * gf = ggml_new_graph(ctx.get());
-    ggml_build_forward_expand(gf, fw);
+    if (with_forward) ggml_build_forward_expand(gf, fw);
     ggml_build_forward_expand(gf, bk);
     ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), be));
     ggml_tensor * ts[7] = { q, k, v, g, be_, st, dO };
@@ -146,8 +157,10 @@ static run_out run_direct(const fixture & f, ggml_backend_t be) {
     run_out r;
     r.packed.resize(ggml_nelements(bk));
     ggml_backend_tensor_get(bk, r.packed.data(), 0, ggml_nbytes(bk));
-    r.attn.resize(S * H * T * B);
-    ggml_backend_tensor_get(fw, r.attn.data(), 0, r.attn.size() * sizeof(float));
+    if (with_forward) {
+        r.attn.resize(S * H * T * B);
+        ggml_backend_tensor_get(fw, r.attn.data(), 0, r.attn.size() * sizeof(float));
+    }
     return r;
 }
 
@@ -221,14 +234,18 @@ int main(int argc, char ** argv) {
     ggml_backend_cpu_set_n_threads(cpu, threads);
     printf("backend %s, threads %d, gate %.0e\n", ggml_backend_name(be), threads, GATE);
 
+    int ran = 0, skipped = 0;
     for (const auto & fn : files) {
         fixture f;
         const bool ok_load = std::filesystem::is_directory(dir + "/" + fn) ? load_oracle(dir + "/" + fn, f) : load(dir + "/" + fn, f);
         if (!ok_load) { fprintf(stderr, "bad fixture %s\n", fn.c_str()); return 2; }
-        if (!ggml_backend_is_cpu(be) && (f.S % 32 != 0 || f.S > 1024)) {
-            printf("%s: S_v=%lld is outside the CUDA kernel's range (multiple of 32, <= 1024), skipped\n", fn.c_str(), (long long) f.S);
+        if (!backend_supports(f, be)) {
+            // the backend itself says no (the CUDA kernel takes S_v a multiple of 32, up to 1024)
+            printf("%s: S_v=%lld, backend %s does not support GATED_DELTA_NET_BACK here, skipped\n", fn.c_str(), (long long) f.S, ggml_backend_name(be));
+            skipped++;
             continue;
         }
+        ran++;
         printf("%s (S_v=%lld H=%lld T=%lld B=%lld)\n", fn.c_str(), (long long) f.S, (long long) f.H, (long long) f.T, (long long) f.B);
 
         run_out d = run_direct(f, be);
@@ -270,6 +287,33 @@ int main(int argc, char ** argv) {
         std::vector<double> dl(m);
         for (size_t i = 0; i < m; ++i) dl[i] = f.a[DBETA][i] * f.a[BETA][i] * (1.0 - f.a[BETA][i]);
         check("autodiff", "dlogit", a.grads[4].data(), dl);
+    }
+    if (!ggml_backend_is_cpu(be)) {
+        // many sequences: (head, sequence) blocks must not depend on the grid's Y limit of 65535
+        fixture f;
+        f.S = 32; f.H = 1; f.T = 1; f.B = 65536;
+        const size_t n = f.S * f.H * f.T * f.B, m = f.H * f.T * f.B;
+        const size_t sz[7] = { n, n, n, m, m, (size_t) (f.S * f.S * f.H * f.B), n };
+        uint32_t x = 12345;
+        for (int i = 0; i < 7; ++i) {
+            f.a[i].resize(sz[i]);
+            for (auto & e : f.a[i]) {
+                x = x * 1664525u + 1013904223u;
+                e = ((x >> 8) & 0xffff) / 65536.0 - 0.5;
+            }
+        }
+        for (auto & e : f.a[G]) e = -std::fabs(e);
+        for (auto & e : f.a[BETA]) e += 0.5;
+        if (backend_supports(f, be)) {
+            run_out c = run_direct(f, cpu, false), d = run_direct(f, be, false);
+            const std::vector<double> ref(c.packed.begin(), c.packed.end());
+            check("many-seq", "packed", d.packed.data(), ref);
+
+        }
+    }
+    if (ran == 0) {
+        printf("no fixture ran on %s (%d skipped as unsupported): nothing was tested\n", ggml_backend_name(be), skipped);
+        g_ok = false;
     }
     printf("%s\n", g_ok ? "PASS" : "FAIL");
     ggml_backend_free(be);

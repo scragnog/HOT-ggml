@@ -26,8 +26,9 @@ __global__ void gated_delta_net_back_cuda(
         const float * q, const float * k, const float * v, const float * g, const float * beta,
         const float * s0, const float * dO, float * out, float * tape_all, float * G_all,
         int S, int H, int T, int B, float scale) {
-    const int h   = blockIdx.x;
-    const int b   = blockIdx.y;
+    // (head, sequence) is flattened onto grid X: grid Y and Z cap at 65535, and n_seqs is not bounded
+    const int h   = blockIdx.x % H;
+    const int b   = blockIdx.x / H;
     const int tid = threadIdx.x;               // column c in the forward replay and phase B, row i in A and C
 
     extern __shared__ float smem[];
@@ -201,7 +202,7 @@ void ggml_cuda_op_gated_delta_net_back(ggml_backend_cuda_context & ctx, ggml_ten
 
     const int    nwarp = S / WARP_SIZE;
     const size_t smem  = (4 * (size_t) S + 2 * nwarp) * sizeof(float);
-    gated_delta_net_back_cuda<<<dim3(H, B), S, smem, ctx.stream()>>>(
+    gated_delta_net_back_cuda<<<(unsigned) (H * B), S, smem, ctx.stream()>>>(
         (const float *) q->data, (const float *) k->data, (const float *) v->data,
         (const float *) g->data, (const float *) beta->data, (const float *) state->data,
         (const float *) dO->data, (float *) dst->data, scratch.get(), scratch.get() + n_tape,
