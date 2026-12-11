@@ -6973,6 +6973,25 @@ struct test_conv_2d : public test_case {
     }
 };
 
+// HOT-Step: CONV_2D with F32 weights past the F16 range (1e5..1.5e5); a backend that rounds the weights to half overflows
+struct test_conv_2d_range : public test_conv_2d {
+    using test_conv_2d::test_conv_2d;
+
+    std::string vars() override {
+        return test_conv_2d::vars() + ",kernel_range=[1e5,1.5e5]";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(ggml_get_name(t), "kernel") == 0) {
+                init_tensor_uniform(t, 1e5f, 1.5e5f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_IM2COL + GGML_OP_MUL_MAT
 // the im2col of a BF16 kernel is F32, which puts F32 in src0 and BF16 in src1 of the mul_mat
 struct test_conv_1d_dw : public test_case {
@@ -10638,6 +10657,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_conv_2d({ 64, 64, 512, 1 },   { 2, 3, 512, 1024 },  GGML_TYPE_F16, 1, 1, 1, 1, 1, 1));
     test_cases.emplace_back(new test_conv_2d({ 512, 128, 256, 1 }, { 3, 3, 256, 128 },   GGML_TYPE_F16, 1, 1, 1, 1, 1, 1));
     test_cases.emplace_back(new test_conv_2d({ 2048, 128, 128, 1 },{ 7, 7, 128, 2 },     GGML_TYPE_F16, 1, 1, 3, 3, 1, 1));
+    test_cases.emplace_back(new test_conv_2d_range({ 64, 64, 32, 1 }, { 1, 1, 32, 64 }, GGML_TYPE_F32, 1, 1, 0, 0, 1, 1));
+    test_cases.emplace_back(new test_conv_2d_range({ 64, 64, 32, 1 }, { 3, 3, 32, 64 }, GGML_TYPE_F32, 1, 1, 1, 1, 1, 1));
 
     // sycl backend will limit task global_range < MAX_INT
     // test cases for 2D im2col with large input W and H (occurs in stable-diffusion)

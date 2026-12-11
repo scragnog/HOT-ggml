@@ -340,6 +340,7 @@ kernel void kernel_conv_2d<half>(
         uint3     ntg[[threads_per_threadgroup]]);
 
 // HOT-Step: conv_2d as a simdgroup matmul, from upstream llama.cpp's ggml (the tensor-API variant is not carried).
+// Instantiated for F16 weights only; F32 weights keep kernel_conv_2d (a weight past the half range would overflow).
 template <typename TK, short NR0, short NR1>
 kernel void kernel_conv_2d_mm(
         constant ggml_metal_kargs_conv_2d & args,
@@ -537,11 +538,9 @@ kernel void kernel_conv_2d_mm(
     }
 }
 
-typedef decltype(kernel_conv_2d_mm<float, 64, 32>) kernel_conv_2d_mm_t;
+typedef decltype(kernel_conv_2d_mm<half, 64, 32>) kernel_conv_2d_mm_t;
 
-template [[host_name("kernel_conv_2d_mm_f32_f32_64x32")]] kernel kernel_conv_2d_mm_t kernel_conv_2d_mm<float, 64, 32>;
 template [[host_name("kernel_conv_2d_mm_f16_f32_64x32")]] kernel kernel_conv_2d_mm_t kernel_conv_2d_mm<half,  64, 32>;
-template [[host_name("kernel_conv_2d_mm_f32_f32_32x64")]] kernel kernel_conv_2d_mm_t kernel_conv_2d_mm<float, 32, 64>;
 template [[host_name("kernel_conv_2d_mm_f16_f32_32x64")]] kernel kernel_conv_2d_mm_t kernel_conv_2d_mm<half,  32, 64>;
 
 typedef void (conv_transpose_1d_t)(

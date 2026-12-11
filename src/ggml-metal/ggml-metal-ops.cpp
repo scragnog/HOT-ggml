@@ -6985,7 +6985,8 @@ int ggml_metal_op_im2col(ggml_metal_op_t ctx, int idx) {
 
 // HOT-Step: conv_2d as a simdgroup matmul (kernel_conv_2d_mm), from upstream llama.cpp's ggml.
 // The naive per-output kernel below stays as the fallback; GGML_METAL_CONV2D_MM=0 selects it for a control run.
-// The matmul kernels round the weights and the input patches to half, with F32 accumulation.
+// The matmul kernels round the input patches to half (F32 accumulation), so only F16 weights take them:
+// an F32 weight past the half range would overflow (upstream also sends F32 weights there).
 
 int ggml_metal_op_conv_2d(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
@@ -7053,23 +7054,26 @@ int ggml_metal_op_conv_2d(ggml_metal_op_t ctx, int idx) {
     // the matmul kernels walk the patches with 32-bit byte offsets inside an image
     // larger images, possibly a strided view, take the generic kernel
     const uint64_t max_off = (ne12 - 1)*nb12 + (ne11 - 1)*nb11 + (ne10 - 1)*nb10 + sizeof(float);
-    const bool     fits_32 = max_off <= UINT32_MAX;
+    // and index output positions (N*OH*OW, plus one tile of slack) and the reduction (IC*KH*KW, plus one step) in int32
+    const int64_t  np_64   = (int64_t) ne3*ne1*ne0;
+    const int64_t  k_64    = (int64_t) ne00*ne01*ne02;
+    const bool     fits_32 = max_off <= UINT32_MAX && np_64 + 64 <= INT32_MAX && k_64 + 32 <= INT32_MAX;
 
-    if (mm_on && props_dev->has_simdgroup_mm && fits_32) {
+    if (mm_on && props_dev->has_simdgroup_mm && fits_32 && op->src[0]->type == GGML_TYPE_F16) {
         auto pipeline = ggml_metal_library_get_pipeline_conv_2d_mm(lib, op);
 
         const int nr0 = pipeline.nr0;
         const int nr1 = pipeline.nr1;
         const int nsg = pipeline.nsg;
 
-        const int64_t NP = ne3*ne1*ne0;
+        const int64_t NP = np_64;
         const int64_t OC = ne03;
 
         // ponytail: no split-K. Upstream splits the reduction (partial sums in scratch behind dst, then a reduce kernel)
         // when the output has under ~1M elements; that scratch needs CONV_2D in ggml_op_alloc_size_may_expand
         // (ggml-backend.cpp). On a full 128-frame chunk every Flash decoder conv outputs 2M+ elements, where upstream also runs one split.
         // Port the split if a small-output, long-reduction conv shows up slow.
-        args.nk = ne00*ne01*ne02;
+        args.nk = (int32_t) k_64;
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
