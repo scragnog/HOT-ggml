@@ -14,6 +14,9 @@
 #define N_MM_SIMD_GROUP_X 2
 #define N_MM_SIMD_GROUP_Y 2
 
+// simdgroups per threadgroup of the conv_2d matmul kernels
+#define N_SG_CONV_2D 4
+
 #define N_ARGMAX_NPART_MAX 256
 #define N_ARGMAX_CHUNK 4096
 
@@ -902,6 +905,7 @@ typedef struct {
     int32_t  p1;
     int32_t  d0;
     int32_t  d1;
+    int32_t  nk;    // reduction length per split (HOT-Step: always the whole reduction, no split-K)
 } ggml_metal_kargs_conv_2d;
 
 typedef struct {

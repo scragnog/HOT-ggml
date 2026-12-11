@@ -10630,6 +10630,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_conv_2d({ 19, 17, 16, 3 }, { 3, 3, 16, 33 }, GGML_TYPE_F16, 2, 3, 4, 2, 2, 1));
     test_cases.emplace_back(new test_conv_2d({ 13, 11, 16, 3 }, { 1, 1, 16, 33 }, GGML_TYPE_F16, 1, 1, 0, 0, 1, 1));
     test_cases.emplace_back(new test_conv_2d({ 19, 17, 8, 2 }, { 3, 3, 8, 17 }, GGML_TYPE_F16, 1, 1, 1, 1, 1, 1, false, 1));
+    // HOT-Step: the ACE Music Flash audio decoder's convolutions ([frequency, time, channels], F16 kernels, stride 1),
+    // with shorter time axes; the 7x7 output conv at full frequency width
+    test_cases.emplace_back(new test_conv_2d({ 8, 32, 1024, 1 },   { 3, 3, 1024, 2048 }, GGML_TYPE_F16, 1, 1, 1, 1, 1, 1));
+    test_cases.emplace_back(new test_conv_2d({ 8, 32, 1024, 1 },   { 1, 1, 1024, 2048 }, GGML_TYPE_F16, 1, 1, 0, 0, 1, 1));
+    test_cases.emplace_back(new test_conv_2d({ 16, 32, 1024, 1 },  { 2, 2, 1024, 4096 }, GGML_TYPE_F16, 1, 1, 1, 1, 1, 1));
+    test_cases.emplace_back(new test_conv_2d({ 64, 64, 512, 1 },   { 2, 3, 512, 1024 },  GGML_TYPE_F16, 1, 1, 1, 1, 1, 1));
+    test_cases.emplace_back(new test_conv_2d({ 512, 128, 256, 1 }, { 3, 3, 256, 128 },   GGML_TYPE_F16, 1, 1, 1, 1, 1, 1));
+    test_cases.emplace_back(new test_conv_2d({ 2048, 128, 128, 1 },{ 7, 7, 128, 2 },     GGML_TYPE_F16, 1, 1, 3, 3, 1, 1));
 
     // sycl backend will limit task global_range < MAX_INT
     // test cases for 2D im2col with large input W and H (occurs in stable-diffusion)
