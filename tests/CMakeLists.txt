@@ -253,6 +253,14 @@ if (NOT GGML_BACKEND_DL)
     add_test(NAME ${TEST_TARGET} COMMAND $<TARGET_FILE:${TEST_TARGET}>)
 
     #
+    # test-gated-delta-net-back (HOT-Step): needs float64 fixtures, so not registered with ctest;
+    # see tests/gen-gated-delta-net-back-fixtures.py
+
+    set(TEST_TARGET test-gated-delta-net-back)
+    add_executable(${TEST_TARGET} ${TEST_TARGET}.cpp)
+    target_link_libraries(${TEST_TARGET} PRIVATE ggml)
+
+    #
     # test-roll
 
     set(TEST_TARGET test-roll)

@@ -12111,6 +12111,178 @@ void ggml_compute_forward_gated_delta_net(
 }
 
 
+// HOT-Step patch: gated-delta-net-back
+//
+// Exact backward of the attention output of GGML_OP_GATED_DELTA_NET (scalar gate).
+// Per (head, sequence): replay the forward from s0 keeping the state after every
+// token (the tape), then walk the tokens in reverse. State matrices use the
+// forward's transposed layout, M[c*S_v + i] = S[i][c] (i key dim, c value dim).
+//
+// Per token, with S the state before it, S' the state after, G' the gradient on S'
+// and G = exp(g):
+//   G'[i][c] += scale * q[i] * dO[c]            dq[i] = scale * sum_c S'[i][c] * dO[c]
+//   kv[c]  = sum_i S[i][c] * k[i]               d[c]  = beta * (v[c] - G * kv[c])
+//   dd[c]  = sum_i k[i] * G'[i][c]              dv[c] = beta * dd[c]
+//   dkv[c] = -beta * G * dd[c]                  dbeta = sum_c dd[c] * (v[c] - G * kv[c])
+//   dk[i]  = sum_c G'[i][c] * d[c] + sum_c S[i][c] * dkv[c]
+//   dg     = G * (sum_ic G'[i][c] * S[i][c] - beta * sum_c dd[c] * kv[c])   (g is the log decay)
+//   G'(next, token t-1) = G * G'[i][c] + k[i] * dkv[c]
+//
+// ponytail: the tape is T*S_v*S_v floats per thread; this is the reference
+// implementation, the CUDA kernel owns the long-window case.
+static void ggml_compute_forward_gated_delta_net_back_f32(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * q     = dst->src[0];
+    const ggml_tensor * k     = dst->src[1];
+    const ggml_tensor * v     = dst->src[2];
+    const ggml_tensor * g     = dst->src[3];
+    const ggml_tensor * beta  = dst->src[4];
+    const ggml_tensor * state = dst->src[5];
+    const ggml_tensor * dO    = dst->src[6];
+
+    const int64_t S = v->ne[0];
+    const int64_t H = v->ne[1];
+    const int64_t T = v->ne[2];
+    const int64_t B = v->ne[3];
+    const int64_t n = S * H * T * B;
+    const int64_t m = H * T * B;
+
+    GGML_ASSERT(g->ne[0] == 1);
+    GGML_ASSERT(ggml_is_contiguous(q) && ggml_is_contiguous(k) && ggml_is_contiguous(v));
+    GGML_ASSERT(ggml_is_contiguous(g) && ggml_is_contiguous(beta) && ggml_is_contiguous(state) && ggml_is_contiguous(dO));
+
+    const float scale = 1.0f / sqrtf((float) S);
+
+    float * out_dq    = (float *) dst->data;
+    float * out_dk    = out_dq + n;
+    float * out_dv    = out_dk + n;
+    float * out_dg    = out_dv + n;
+    float * out_dbeta = out_dg + m;
+
+    const int64_t per_thread = (T + 1) * S * S + 5 * S + CACHE_LINE_SIZE_F32;
+    float * wbase = (float *) params->wdata + params->ith * per_thread + CACHE_LINE_SIZE_F32;
+    float * tape = wbase;                    // [T][S*S]: state after token t
+    float * Gst  = tape + T * S * S;         // [S*S]: gradient on the state
+    float * kv   = Gst + S * S;
+    float * dl   = kv + S;                   // d[c]
+    float * dd   = dl + S;
+    float * dkv  = dd + S;
+    float * tmp  = dkv + S;
+
+    const int64_t nr = H * B;
+    for (int64_t ir = params->ith; ir < nr; ir += params->nth) {
+        const int64_t h = ir % H;
+        const int64_t b = ir / H;
+        const float * s0 = (const float *) state->data + (b * H + h) * S * S;
+
+        // row (b, t, h) of a [.., H, T, B] tensor
+        #define ROW(t) (((b * T + (t)) * H + h))
+
+        // forward replay: tape[t] = state after token t
+        for (int64_t t = 0; t < T; ++t) {
+            const float * k_t  = (const float *) k->data + ROW(t) * S;
+            const float * v_t  = (const float *) v->data + ROW(t) * S;
+            const float   bt   = ((const float *) beta->data)[ROW(t)];
+            const float   gdec = expf(((const float *) g->data)[ROW(t)]);
+            const float * sp   = t == 0 ? s0 : tape + (t - 1) * S * S;
+            float       * sn   = tape + t * S * S;
+            for (int64_t c = 0; c < S; ++c) {
+                float dot = 0.0f;
+                for (int64_t i = 0; i < S; ++i) {
+                    dot += gdec * sp[c * S + i] * k_t[i];
+                }
+                const float d = (v_t[c] - dot) * bt;
+                for (int64_t i = 0; i < S; ++i) {
+                    sn[c * S + i] = gdec * sp[c * S + i] + k_t[i] * d;
+                }
+            }
+        }
+
+        // reverse walk
+        memset(Gst, 0, S * S * sizeof(float));
+        for (int64_t t = T - 1; t >= 0; --t) {
+            const float * q_t  = (const float *) q->data  + ROW(t) * S;
+            const float * k_t  = (const float *) k->data  + ROW(t) * S;
+            const float * v_t  = (const float *) v->data  + ROW(t) * S;
+            const float * do_t = (const float *) dO->data + ROW(t) * S;
+            const float   bt   = ((const float *) beta->data)[ROW(t)];
+            const float   gdec = expf(((const float *) g->data)[ROW(t)]);
+            const float * sa   = tape + t * S * S;                       // S'
+            const float * sp   = t == 0 ? s0 : tape + (t - 1) * S * S;   // S
+
+            float * dq_t = out_dq + ROW(t) * S;
+            float * dk_t = out_dk + ROW(t) * S;
+            float * dv_t = out_dv + ROW(t) * S;
+
+            // G' += scale * q (x) dO ; dq = scale * S' dO
+            for (int64_t i = 0; i < S; ++i) {
+                double acc = 0.0;
+                for (int64_t c = 0; c < S; ++c) {
+                    acc += (double) sa[c * S + i] * do_t[c];
+                    Gst[c * S + i] += scale * q_t[i] * do_t[c];
+                }
+                dq_t[i] = scale * (float) acc;
+            }
+
+            // kv, d, dd, dv, dkv, dbeta
+            double dbeta = 0.0, dgsum = 0.0;
+            for (int64_t c = 0; c < S; ++c) {
+                double a = 0.0, a2 = 0.0;
+                for (int64_t i = 0; i < S; ++i) {
+                    a  += (double) sp[c * S + i] * k_t[i];
+                    a2 += (double) k_t[i] * Gst[c * S + i];
+                }
+                kv[c]  = (float) a;
+                dd[c]  = (float) a2;
+                const float r = v_t[c] - gdec * kv[c];
+                dl[c]  = bt * r;
+                dv_t[c] = bt * dd[c];
+                dkv[c] = -bt * gdec * dd[c];
+                dbeta += (double) dd[c] * r;
+                dgsum -= (double) bt * dd[c] * kv[c];
+            }
+
+            // dk, dg
+            for (int64_t i = 0; i < S; ++i) {
+                tmp[i] = 0.0f;
+            }
+            for (int64_t c = 0; c < S; ++c) {
+                for (int64_t i = 0; i < S; ++i) {
+                    tmp[i] += Gst[c * S + i] * dl[c] + sp[c * S + i] * dkv[c];
+                    dgsum  += (double) Gst[c * S + i] * sp[c * S + i];
+                }
+            }
+            memcpy(dk_t, tmp, S * sizeof(float));
+            out_dbeta[ROW(t)] = (float) dbeta;
+            out_dg   [ROW(t)] = gdec * (float) dgsum;
+
+            // gradient on the previous state
+            for (int64_t c = 0; c < S; ++c) {
+                for (int64_t i = 0; i < S; ++i) {
+                    Gst[c * S + i] = gdec * Gst[c * S + i] + k_t[i] * dkv[c];
+                }
+            }
+        }
+        #undef ROW
+    }
+}
+
+void ggml_compute_forward_gated_delta_net_back(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    switch (dst->src[0]->type) {
+        case GGML_TYPE_F32:
+            {
+                ggml_compute_forward_gated_delta_net_back_f32(params, dst);
+            } break;
+        default:
+            {
+                GGML_ABORT("fatal error");
+            }
+    }
+}
+
 // ggml_compute_forward_dsv4_hc_comb
 
 static void ggml_dsv4_hc_comb_norm_cols(float * comb, float eps) {

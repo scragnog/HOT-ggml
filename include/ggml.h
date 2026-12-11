@@ -617,6 +617,9 @@ extern "C" {
         GGML_OP_CONVROT8,
         GGML_OP_CONVROT8_BACK,
 
+        // HOT-Step: exact backward of GGML_OP_GATED_DELTA_NET's attention output
+        GGML_OP_GATED_DELTA_NET_BACK,
+
         GGML_OP_COUNT,
     };
 
@@ -2865,6 +2868,40 @@ extern "C" {
             struct ggml_tensor  * beta,
             struct ggml_tensor  * state,
             int64_t               K);
+
+    // HOT-Step patch: gated-delta-net-back
+    //
+    // Exact backward of ggml_gated_delta_net() for the attention output (the first
+    // S_v*H_v*n_tokens*n_seqs floats of the forward result). It replays the forward
+    // recurrence from the initial state into a per-token state tape, then walks it in
+    // reverse. Gradients that arrive on the state snapshots are not propagated, and
+    // neither is a gradient into `state` (the initial state is a constant of the
+    // graph: a detached prefix). The inference forward op is untouched.
+    //
+    // v1 restrictions (asserted): F32; q, k, v, g, beta, state and dO contiguous;
+    // H_k == H_v and the same n_seqs for q, k and v (no head broadcast); scalar gate
+    // (g->ne[0] == 1; the KDA vector gate has no backward yet).
+    //   q, k, v : [S_v, H, n_tokens, n_seqs]
+    //   g, beta : [1,   H, n_tokens, n_seqs]   (g is the LOG decay: the op applies exp(g))
+    //   state   : [S_v, S_v, H, n_seqs]
+    //   dO      : [S_v, H, n_tokens, n_seqs]   gradient of the attention output
+    // The result is one flat F32 tensor packing dq | dk | dv | dg | dbeta; read the
+    // pieces with the *_get_* views below (shapes of q/k/v and g/beta).
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_back(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * dO);
+
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_back_get_dq   (struct ggml_context * ctx, struct ggml_tensor * packed);
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_back_get_dk   (struct ggml_context * ctx, struct ggml_tensor * packed);
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_back_get_dv   (struct ggml_context * ctx, struct ggml_tensor * packed);
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_back_get_dg   (struct ggml_context * ctx, struct ggml_tensor * packed);
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_back_get_dbeta(struct ggml_context * ctx, struct ggml_tensor * packed);
 
     // DSA lightning indexer
     //

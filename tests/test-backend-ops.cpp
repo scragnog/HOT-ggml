@@ -5180,6 +5180,74 @@ struct test_gated_delta_net : public test_case {
     }
 };
 
+// HOT-Step patch: gated-delta-net-back
+// Finite-difference gradient check of the attention output of GGML_OP_GATED_DELTA_NET through
+// the autodiff path (q, k, v, g, beta are params; beta goes through the sigmoid like the model's).
+// Only the attention part of the packed result is read: gradients into the state snapshots are
+// not propagated, so they must not be part of the loss.
+struct test_gated_delta_net_grad : public test_case {
+    const int64_t head_count;
+    const int64_t head_size;
+    const int64_t n_seq_tokens;
+    const int64_t n_seqs;
+
+    std::string vars() override {
+        return VARS_TO_STR4(head_count, head_size, n_seq_tokens, n_seqs);
+    }
+
+    test_gated_delta_net_grad(int64_t head_count = 2, int64_t head_size = 8, int64_t n_seq_tokens = 5, int64_t n_seqs = 1)
+        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs) {}
+
+    // the graph's last op is a VIEW of the attention part; name the case for what it checks
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GATED_DELTA_NET_BACK";
+    }
+
+    float grad_eps() override { return 1e-2f; }
+    bool grad_precise() override { return true; }
+    double max_maa_err() override { return 5e-3; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t S = head_size, H = head_count, T = n_seq_tokens, B = n_seqs;
+        ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, T, B);
+        ggml_tensor * k    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, T, B);
+        ggml_tensor * v    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, T, B);
+        ggml_tensor * g    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, T, B);
+        ggml_tensor * bx   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, T, B);
+        ggml_tensor * st   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, H, B);
+        ggml_set_param(q);
+        ggml_set_param(k);
+        ggml_set_param(v);
+        ggml_set_param(g);
+        ggml_set_param(bx);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+        ggml_set_name(g, "g");
+        ggml_set_name(bx, "beta_logit");
+        ggml_set_name(st, "state");
+        ggml_tensor * beta = ggml_sigmoid(ctx, bx);
+        ggml_tensor * r    = ggml_gated_delta_net(ctx, q, k, v, g, beta, st, 1);
+        return ggml_view_1d(ctx, r, S * H * T * B, 0);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "q") == 0 || strcmp(t->name, "k") == 0) {
+                init_tensor_uniform(t, -0.4f, 0.4f);
+            } else if (strcmp(t->name, "g") == 0) {
+                init_tensor_uniform(t, -1.5f, -0.05f);
+            } else if (strcmp(t->name, "state") == 0) {
+                init_tensor_uniform(t, -0.5f, 0.5f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
 struct test_gated_delta_net_cache_fusion : public test_case {
     const ggml_type type;
@@ -12703,6 +12771,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
+
+    test_cases.emplace_back(new test_gated_delta_net_grad(2, 8, 1, 1));
+    test_cases.emplace_back(new test_gated_delta_net_grad(2, 8, 5, 1));
+    test_cases.emplace_back(new test_gated_delta_net_grad(3, 16, 7, 2));
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1));

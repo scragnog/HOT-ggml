@@ -1,0 +1,217 @@
+// HOT-Step: parity of GGML_OP_GATED_DELTA_NET_BACK (and its autodiff wiring) against float64 fixtures.
+//
+//   test-gated-delta-net-back FIXTURE_DIR [--backend NAME] [--threads N]
+//
+// Fixtures come from gen-gated-delta-net-back-fixtures.py (layout documented there). For every
+// fixture the test checks, per gradient, the relative L2 error and the max error relative to the
+// largest reference entry, for:
+//   direct   : ggml_gated_delta_net_back() fed with the fixture's dO
+//   autodiff : ggml_build_backward_expand() on sum(attn * dO), beta through a sigmoid
+// It also compares the forward attention output with the fixture and checks that two runs, and
+// the 1-thread and N-thread runs, are bit-identical. Exit 0 = all within GATE (1e-4).
+#include <ggml.h>
+#include <ggml-cpu.h>
+#include <ggml-alloc.h>
+#include <ggml-backend.h>
+#include <ggml-cpp.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <algorithm>
+#include <filesystem>
+
+static const double GATE = 1e-4;
+
+struct fixture {
+    int64_t S, H, T, B;
+    std::vector<double> a[13]; // q k v g beta s0 dO | o dq dk dv dg dbeta
+};
+enum { Q, K, V, G, BETA, S0, DO, O, DQ, DK, DV, DG, DBETA };
+static const char * NAMES[13] = { "q", "k", "v", "g", "beta", "s0", "dO", "o", "dq", "dk", "dv", "dg", "dbeta" };
+
+static bool load(const std::string & path, fixture & f) {
+    FILE * fp = fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    int64_t hdr[4];
+    if (fread(hdr, sizeof(int64_t), 4, fp) != 4) { fclose(fp); return false; }
+    f.S = hdr[0]; f.H = hdr[1]; f.T = hdr[2]; f.B = hdr[3];
+    const size_t n  = f.S * f.H * f.T * f.B;
+    const size_t m  = f.H * f.T * f.B;
+    const size_t sz[13] = { n, n, n, m, m, (size_t) (f.S * f.S * f.H * f.B), n, n, n, n, n, m, m };
+    for (int i = 0; i < 13; ++i) {
+        f.a[i].resize(sz[i]);
+        if (fread(f.a[i].data(), sizeof(double), sz[i], fp) != sz[i]) { fclose(fp); return false; }
+    }
+    fclose(fp);
+    return true;
+}
+
+static std::vector<float> f32(const std::vector<double> & d) {
+    return std::vector<float>(d.begin(), d.end());
+}
+
+static bool g_ok = true;
+
+static void check(const char * what, const char * name, const float * got, const std::vector<double> & ref) {
+    double num = 0, den = 0, emax = 0, rmax = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double e = (double) got[i] - ref[i];
+        num += e * e; den += ref[i] * ref[i];
+        emax = std::max(emax, std::fabs(e)); rmax = std::max(rmax, std::fabs(ref[i]));
+    }
+    const double rel = std::sqrt(num / den), relmax = emax / rmax;
+    const bool ok = std::isfinite(rel) && rel <= GATE && relmax <= GATE;
+    printf("  %-9s %-6s rel L2 %.3e  max|err|/max|ref| %.3e  %s\n", what, name, rel, relmax, ok ? "ok" : "FAIL");
+    g_ok = g_ok && ok;
+}
+
+struct run_out {
+    std::vector<float> packed; // direct: dq dk dv dg dbeta
+    std::vector<float> grads[5], attn;
+};
+
+static ggml_backend_t make_backend(const std::string & name, int threads) {
+    ggml_backend_t be = name.empty() ? ggml_backend_cpu_init() : ggml_backend_init_by_name(name.c_str(), nullptr);
+    if (!be) { fprintf(stderr, "backend init failed\n"); exit(2); }
+    if (ggml_backend_is_cpu(be)) ggml_backend_cpu_set_n_threads(be, threads);
+    return be;
+}
+
+static run_out run_direct(const fixture & f, ggml_backend_t be) {
+    ggml_init_params ip = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(ip));
+    const int64_t S = f.S, H = f.H, T = f.T, B = f.B;
+    auto * q  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, S, H, T, B);
+    auto * k  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, S, H, T, B);
+    auto * v  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, S, H, T, B);
+    auto * g  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 1, H, T, B);
+    auto * be_ = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 1, H, T, B);
+    auto * st = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, S, S, H, B);
+    auto * dO = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, S, H, T, B);
+    auto * fw = ggml_gated_delta_net(ctx.get(), q, k, v, g, be_, st, 1);
+    auto * bk = ggml_gated_delta_net_back(ctx.get(), q, k, v, g, be_, st, dO);
+    ggml_cgraph * gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, fw);
+    ggml_build_forward_expand(gf, bk);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), be));
+    ggml_tensor * ts[7] = { q, k, v, g, be_, st, dO };
+    for (int i = 0; i < 7; ++i) {
+        auto d = f32(f.a[i]);
+        ggml_backend_tensor_set(ts[i], d.data(), 0, ggml_nbytes(ts[i]));
+    }
+    if (ggml_backend_graph_compute(be, gf) != GGML_STATUS_SUCCESS) { fprintf(stderr, "compute failed\n"); exit(2); }
+    run_out r;
+    r.packed.resize(ggml_nelements(bk));
+    ggml_backend_tensor_get(bk, r.packed.data(), 0, ggml_nbytes(bk));
+    r.attn.resize(S * H * T * B);
+    ggml_backend_tensor_get(fw, r.attn.data(), 0, r.attn.size() * sizeof(float));
+    return r;
+}
+
+static run_out run_autodiff(const fixture & f, ggml_backend_t be) {
+    const size_t mem = ggml_tensor_overhead() * 256 + 2 * ggml_graph_overhead_custom(GGML_DEFAULT_GRAPH_SIZE, true);
+    ggml_init_params ip = { mem, nullptr, true };
+    ggml_context_ptr ctx(ggml_init(ip));
+    const int64_t S = f.S, H = f.H, T = f.T, B = f.B;
+    auto * q  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, S, H, T, B);
+    auto * k  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, S, H, T, B);
+    auto * v  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, S, H, T, B);
+    auto * g  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 1, H, T, B);
+    auto * bl = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 1, H, T, B); // beta logit
+    auto * st = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, S, S, H, B);
+    auto * dO = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, S, H, T, B);
+    for (auto * p : { q, k, v, g, bl }) ggml_set_param(p);
+    auto * beta = ggml_sigmoid(ctx.get(), bl);
+    auto * fw   = ggml_gated_delta_net(ctx.get(), q, k, v, g, beta, st, 1);
+    auto * attn = ggml_view_4d(ctx.get(), fw, S, H, T, B, sizeof(float) * S, sizeof(float) * S * H, sizeof(float) * S * H * T, 0);
+    auto * loss = ggml_sum(ctx.get(), ggml_mul(ctx.get(), attn, dO));
+    ggml_set_loss(loss);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), GGML_DEFAULT_GRAPH_SIZE, true);
+    ggml_cgraph * gb = ggml_new_graph_custom(ctx.get(), GGML_DEFAULT_GRAPH_SIZE, true);
+    ggml_build_forward_expand(gf, loss);
+    ggml_graph_cpy(gf, gb);
+    ggml_build_backward_expand(ctx.get(), gb, nullptr);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), be));
+    ggml_tensor * ts[7] = { q, k, v, g, nullptr, st, dO };
+    for (int i : { 0, 1, 2, 3, 5, 6 }) {
+        auto d = f32(f.a[i]);
+        ggml_backend_tensor_set(ts[i], d.data(), 0, ggml_nbytes(ts[i]));
+    }
+    std::vector<float> bf(f.a[BETA].size()); // logit = log(b / (1 - b))
+    for (size_t i = 0; i < bf.size(); ++i) bf[i] = (float) std::log(f.a[BETA][i] / (1.0 - f.a[BETA][i]));
+    ggml_backend_tensor_set(bl, bf.data(), 0, ggml_nbytes(bl));
+    ggml_graph_reset(gb);
+    if (ggml_backend_graph_compute(be, gb) != GGML_STATUS_SUCCESS) { fprintf(stderr, "compute failed\n"); exit(2); }
+    run_out r;
+    ggml_tensor * ps[5] = { q, k, v, g, bl };
+    for (int i = 0; i < 5; ++i) {
+        ggml_tensor * gr = ggml_graph_get_grad(gb, ps[i]);
+        r.grads[i].resize(ggml_nelements(gr));
+        ggml_backend_tensor_get(gr, r.grads[i].data(), 0, ggml_nbytes(gr));
+    }
+    r.attn.resize(S * H * T * B);
+    ggml_backend_tensor_get(fw, r.attn.data(), 0, r.attn.size() * sizeof(float));
+    return r;
+}
+
+int main(int argc, char ** argv) {
+    if (argc < 2) { fprintf(stderr, "usage: %s FIXTURE_DIR [--backend NAME] [--threads N]\n", argv[0]); return 2; }
+    std::string dir = argv[1], backend;
+    int threads = 4;
+    for (int i = 2; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--backend")) backend = argv[i + 1];
+        else if (!strcmp(argv[i], "--threads")) threads = atoi(argv[i + 1]);
+    }
+    std::vector<std::string> files;
+    for (const auto & e : std::filesystem::directory_iterator(dir)) {
+        const std::string n = e.path().filename().string();
+        if (n.rfind("gdnb_", 0) == 0 && e.path().extension() == ".bin") files.push_back(n);
+    }
+    if (files.empty()) { fprintf(stderr, "no gdnb_*.bin fixtures in %s\n", dir.c_str()); return 2; }
+    std::sort(files.begin(), files.end());
+
+    ggml_backend_load_all();
+    ggml_backend_t be  = make_backend(backend, threads);
+    ggml_backend_t be1 = make_backend(backend, 1);
+    printf("backend %s, threads %d, gate %.0e\n", ggml_backend_name(be), threads, GATE);
+
+    for (const auto & fn : files) {
+        fixture f;
+        if (!load(dir + "/" + fn, f)) { fprintf(stderr, "bad fixture %s\n", fn.c_str()); return 2; }
+        printf("%s (S_v=%lld H=%lld T=%lld B=%lld)\n", fn.c_str(), (long long) f.S, (long long) f.H, (long long) f.T, (long long) f.B);
+
+        run_out d = run_direct(f, be);
+        const size_t n = f.a[DQ].size(), m = f.a[DG].size();
+        check("forward", "attn", d.attn.data(), f.a[O]);
+        const float * p = d.packed.data();
+        check("direct", "dq", p, f.a[DQ]);
+        check("direct", "dk", p + n, f.a[DK]);
+        check("direct", "dv", p + 2 * n, f.a[DV]);
+        check("direct", "dg", p + 3 * n, f.a[DG]);
+        check("direct", "dbeta", p + 3 * n + m, f.a[DBETA]);
+
+        run_out d2 = run_direct(f, be);
+        run_out d1 = run_direct(f, be1);
+        const bool same = d.packed == d2.packed && d.packed == d1.packed;
+        printf("  bit-identical across 2 runs and 1 vs %d threads: %s\n", threads, same ? "yes" : "NO");
+        g_ok = g_ok && same;
+
+        run_out a = run_autodiff(f, be);
+        check("autodiff", "dq", a.grads[0].data(), f.a[DQ]);
+        check("autodiff", "dk", a.grads[1].data(), f.a[DK]);
+        check("autodiff", "dv", a.grads[2].data(), f.a[DV]);
+        check("autodiff", "dg", a.grads[3].data(), f.a[DG]);
+        // beta goes through sigmoid: d logit = dbeta * beta * (1 - beta)
+        std::vector<double> dl(m);
+        for (size_t i = 0; i < m; ++i) dl[i] = f.a[DBETA][i] * f.a[BETA][i] * (1.0 - f.a[BETA][i]);
+        check("autodiff", "dlogit", a.grads[4].data(), dl);
+    }
+    printf("%s\n", g_ok ? "PASS" : "FAIL");
+    ggml_backend_free(be);
+    ggml_backend_free(be1);
+    return g_ok ? 0 : 1;
+}

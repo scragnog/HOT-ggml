@@ -1122,10 +1122,12 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "CONVROT8",
     "CONVROT8_BACK",
+
+    "GATED_DELTA_NET_BACK",
 };
 
-// HOT-Step patch: flash-attn-train + HOT-Step ConvRot8 (102 -> 106)
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+// HOT-Step patch: flash-attn-train + HOT-Step ConvRot8 + gated-delta-net-back (102 -> 107)
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1246,10 +1248,12 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "convrot8(weight,x,scales,bias)",
     "convrot8_back(dy,forward)",
+
+    "gated_delta_net_back(q, k, v, g, beta, s, dO)",
 };
 
-// HOT-Step patch: flash-attn-train + HOT-Step ConvRot8 (102 -> 106)
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+// HOT-Step patch: flash-attn-train + HOT-Step ConvRot8 + gated-delta-net-back (102 -> 107)
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6936,6 +6940,81 @@ struct ggml_tensor * ggml_gated_delta_net(
     return result;
 }
 
+// HOT-Step patch: gated-delta-net-back
+//
+// Packed result layout, in floats: dq [n] | dk [n] | dv [n] | dg [m] | dbeta [m],
+// n = S_v*H*n_tokens*n_seqs and m = H*n_tokens*n_seqs.
+
+static void ggml_gated_delta_net_back_sizes(const struct ggml_tensor * v, int64_t * n, int64_t * m) {
+    *n = v->ne[0] * v->ne[1] * v->ne[2] * v->ne[3];
+    *m = v->ne[1] * v->ne[2] * v->ne[3];
+}
+
+struct ggml_tensor * ggml_gated_delta_net_back(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * dO) {
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32);
+    GGML_ASSERT(g->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32);
+    GGML_ASSERT(state->type == GGML_TYPE_F32 && dO->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(q) && ggml_is_contiguous(k) && ggml_is_contiguous(v));
+    GGML_ASSERT(ggml_is_contiguous(g) && ggml_is_contiguous(beta));
+    GGML_ASSERT(ggml_is_contiguous(state) && ggml_is_contiguous(dO));
+
+    const int64_t S_v      = v->ne[0];
+    const int64_t H        = v->ne[1];
+    const int64_t n_tokens = v->ne[2];
+    const int64_t n_seqs   = v->ne[3];
+
+    // no head or sequence broadcast on q and k: dq/dk would need a cross-head sum
+    GGML_ASSERT(ggml_are_same_shape(q, v) && ggml_are_same_shape(k, v));
+    GGML_ASSERT(ggml_are_same_shape(dO, v));
+    // scalar gate only (the KDA vector gate has no backward)
+    GGML_ASSERT(g->ne[0] == 1 && g->ne[1] == H && g->ne[2] == n_tokens && g->ne[3] == n_seqs);
+    GGML_ASSERT(beta->ne[0] == 1 && beta->ne[1] == H && beta->ne[2] == n_tokens && beta->ne[3] == n_seqs);
+    GGML_ASSERT(state->ne[0] == S_v && state->ne[1] == S_v && state->ne[2] == H && state->ne[3] == n_seqs);
+
+    int64_t n, m;
+    ggml_gated_delta_net_back_sizes(v, &n, &m);
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3*n + 2*m);
+
+    result->op     = GGML_OP_GATED_DELTA_NET_BACK;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = g;
+    result->src[4] = beta;
+    result->src[5] = state;
+    result->src[6] = dO;
+
+    return result;
+}
+
+static struct ggml_tensor * ggml_gated_delta_net_back_piece(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * packed,
+        int                   which) { // 0 dq, 1 dk, 2 dv, 3 dg, 4 dbeta
+    GGML_ASSERT(packed->op == GGML_OP_GATED_DELTA_NET_BACK);
+    const struct ggml_tensor * v = packed->src[2];
+    int64_t n, m;
+    ggml_gated_delta_net_back_sizes(v, &n, &m);
+    const int64_t ne0 = which < 3 ? v->ne[0] : 1;
+    const size_t  off = sizeof(float) * (which < 3 ? which*n : 3*n + (which - 3)*m);
+    return ggml_view_4d(ctx, packed, ne0, v->ne[1], v->ne[2], v->ne[3],
+            sizeof(float)*ne0, sizeof(float)*ne0*v->ne[1], sizeof(float)*ne0*v->ne[1]*v->ne[2], off);
+}
+
+struct ggml_tensor * ggml_gated_delta_net_back_get_dq   (struct ggml_context * ctx, struct ggml_tensor * p) { return ggml_gated_delta_net_back_piece(ctx, p, 0); }
+struct ggml_tensor * ggml_gated_delta_net_back_get_dk   (struct ggml_context * ctx, struct ggml_tensor * p) { return ggml_gated_delta_net_back_piece(ctx, p, 1); }
+struct ggml_tensor * ggml_gated_delta_net_back_get_dv   (struct ggml_context * ctx, struct ggml_tensor * p) { return ggml_gated_delta_net_back_piece(ctx, p, 2); }
+struct ggml_tensor * ggml_gated_delta_net_back_get_dg   (struct ggml_context * ctx, struct ggml_tensor * p) { return ggml_gated_delta_net_back_piece(ctx, p, 3); }
+struct ggml_tensor * ggml_gated_delta_net_back_get_dbeta(struct ggml_context * ctx, struct ggml_tensor * p) { return ggml_gated_delta_net_back_piece(ctx, p, 4); }
+
 // ggml_lightning_indexer
 
 struct ggml_tensor * ggml_lightning_indexer(
@@ -7852,6 +7931,13 @@ static void ggml_compute_backward(
                         ggml_add_or_set(ctx, cgraph, isrc0, ggml_silu_back(ctx, grad, src0));
                     }
                 } break;
+                case GGML_UNARY_OP_SIGMOID: {
+                    // HOT-Step patch: gated-delta-net-back -- d sigmoid(x) = y * (1 - y)
+                    if (src0_needs_grads) {
+                        ggml_add_or_set(ctx, cgraph, isrc0,
+                            ggml_mul(ctx, grad, ggml_mul(ctx, tensor, ggml_scale_bias(ctx, tensor, -1.0f, 1.0f))));
+                    }
+                } break;
                 case GGML_UNARY_OP_EXP: {
                     if (src0_needs_grads) {
                         ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, tensor, grad));
@@ -7949,6 +8035,39 @@ static void ggml_compute_backward(
         } break;
         case GGML_OP_FLASH_ATTN_TRAIN_BACK: {
             GGML_ABORT("%s: FLASH_ATTN_TRAIN_BACK is not differentiable", __func__);
+        } break;
+        // HOT-Step patch: gated-delta-net-back
+        case GGML_OP_GATED_DELTA_NET: {
+            // Only the attention output carries a gradient: the state snapshots
+            // are treated as constants, and so is the initial state (src[5]).
+            struct ggml_tensor * g_   = tensor->src[3];
+            struct ggml_tensor * beta = tensor->src[4];
+            struct ggml_tensor * st   = tensor->src[5];
+            const size_t isrc3 = ggml_hash_find(hash_set, g_);
+            const size_t isrc4 = ggml_hash_find(hash_set, beta);
+            const size_t isrc5 = ggml_hash_find(hash_set, st);
+            const bool src3_needs_grads = isrc3 != GGML_HASHSET_FULL && ggml_bitset_get(hash_set->used, isrc3) && grads_needed[isrc3];
+            const bool src4_needs_grads = isrc4 != GGML_HASHSET_FULL && ggml_bitset_get(hash_set->used, isrc4) && grads_needed[isrc4];
+            const bool src5_needs_grads = isrc5 != GGML_HASHSET_FULL && ggml_bitset_get(hash_set->used, isrc5) && grads_needed[isrc5];
+            GGML_ASSERT(!src5_needs_grads && "GATED_DELTA_NET backward does not propagate into the initial state");
+            if (src0_needs_grads || src1_needs_grads || src2_needs_grads || src3_needs_grads || src4_needs_grads) {
+                const int64_t S_v = src2->ne[0], H = src2->ne[1], T = src2->ne[2], B = src2->ne[3];
+                struct ggml_tensor * gc = ggml_is_contiguous(grad) ? grad : ggml_cont(ctx, grad);
+                struct ggml_tensor * dO = ggml_view_4d(ctx, gc, S_v, H, T, B,
+                        sizeof(float)*S_v, sizeof(float)*S_v*H, sizeof(float)*S_v*H*T, 0);
+                #define GDN_C(x) (ggml_is_contiguous(x) ? (x) : ggml_cont(ctx, (x)))
+                struct ggml_tensor * bk = ggml_gated_delta_net_back(
+                        ctx, GDN_C(src0), GDN_C(src1), GDN_C(src2), GDN_C(g_), GDN_C(beta), GDN_C(st), dO);
+                #undef GDN_C
+                if (src0_needs_grads) ggml_add_or_set(ctx, cgraph, isrc0, ggml_gated_delta_net_back_get_dq(ctx, bk));
+                if (src1_needs_grads) ggml_add_or_set(ctx, cgraph, isrc1, ggml_gated_delta_net_back_get_dk(ctx, bk));
+                if (src2_needs_grads) ggml_add_or_set(ctx, cgraph, isrc2, ggml_gated_delta_net_back_get_dv(ctx, bk));
+                if (src3_needs_grads) ggml_add_or_set(ctx, cgraph, isrc3, ggml_gated_delta_net_back_get_dg(ctx, bk));
+                if (src4_needs_grads) ggml_add_or_set(ctx, cgraph, isrc4, ggml_gated_delta_net_back_get_dbeta(ctx, bk));
+            }
+        } break;
+        case GGML_OP_GATED_DELTA_NET_BACK: {
+            GGML_ABORT("%s: GATED_DELTA_NET_BACK is not differentiable", __func__);
         } break;
         case GGML_OP_CONVROT8: {
             const struct ggml_tensor * src3 = tensor->src[3];
