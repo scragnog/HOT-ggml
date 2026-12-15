@@ -708,6 +708,23 @@ typedef struct {
     float    eps;
 } ggml_metal_kargs_rms_norm_back;
 
+// HOT-Step: SOFT_MAX_BACK, CROSS_ENTROPY_LOSS(_BACK). supports_op requires every
+// tensor contiguous, so a row is ne00 floats at row * ne00.
+typedef struct {
+    int32_t ne00;
+    int32_t nrows;
+    float   scale;
+} ggml_metal_kargs_hs_rows;
+
+// HOT-Step: GATED_DELTA_NET_BACK (see kernel_gated_delta_net_back_f32).
+typedef struct {
+    int32_t S;
+    int32_t H;
+    int32_t T;
+    int32_t B;
+    float   scale;
+} ggml_metal_kargs_gated_delta_net_back;
+
 // HOT-Step: CONVROT8 / CONVROT8_BACK. Everything else (row strides) is
 // implied by `in`/`out` since ggml_convrot8()'s own constructor in ggml.c
 // requires weight/x/scales/(bias) all fully contiguous -- see the kernels'

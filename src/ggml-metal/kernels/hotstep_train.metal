@@ -4066,3 +4066,341 @@ kernel void kernel_mul_mm_k32_f32(
         }
     }
 }
+
+// HOT-Step: SOFT_MAX_BACK, CROSS_ENTROPY_LOSS and CROSS_ENTROPY_LOSS_BACK (F32, contiguous; the
+// Flash LM trainer's attention backward and loss head). Not in upstream's Metal backend. One
+// threadgroup per row, a power-of-two number of threads >= 32, so every simdgroup is full and the
+// two-level reduction below sums in a fixed order: two runs give the same bits. The maths follows
+// ggml-cpu/ops.cpp, which accumulates the row sums in double; these accumulate in float, as CUDA does.
+
+// Threadgroup sum and max of one value per thread. sh holds 32 floats; the leading barrier lets
+// one kernel reduce several times through the same scratch.
+static inline float hs_tg_sum(float x, threadgroup float * sh, ushort sgitg, ushort tiisg) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg == 0) {
+        sh[tiisg] = 0.0f;
+    }
+    x = simd_sum(x);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tiisg == 0) {
+        sh[sgitg] = x;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return simd_sum(sh[tiisg]);
+}
+
+static inline float hs_tg_max(float x, threadgroup float * sh, ushort sgitg, ushort tiisg) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg == 0) {
+        sh[tiisg] = -INFINITY;
+    }
+    x = simd_max(x);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tiisg == 0) {
+        sh[sgitg] = x;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return simd_max(sh[tiisg]);
+}
+
+// dx = scale * (dy - dot(y, dy)) * y, per row. src0 dy, src1 y (the forward's output).
+kernel void kernel_soft_max_back_f32(
+        constant ggml_metal_kargs_hs_rows & args,
+        device const float * dy,
+        device const float * y,
+        device       float * dst,
+        threadgroup  float * sh [[threadgroup(0)]],
+        uint   tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_position_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort   ntg[[threads_per_threadgroup]]) {
+    const int64_t o = (int64_t) tgpig * args.ne00;
+    float d = 0.0f;
+    for (int i = tpitg; i < args.ne00; i += ntg) {
+        d += y[o + i] * dy[o + i];
+    }
+    d = hs_tg_sum(d, sh, sgitg, tiisg);
+    for (int i = tpitg; i < args.ne00; i += ntg) {
+        dst[o + i] = args.scale * (dy[o + i] - d) * y[o + i];
+    }
+}
+
+// Pass 1 of CROSS_ENTROPY_LOSS: tmp[row] = sum_i labels[i] * log_softmax(logits)[i].
+kernel void kernel_cross_entropy_loss_rows_f32(
+        constant ggml_metal_kargs_hs_rows & args,
+        device const float * logits,
+        device const float * labels,
+        device       float * tmp,
+        threadgroup  float * sh [[threadgroup(0)]],
+        uint   tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_position_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort   ntg[[threads_per_threadgroup]]) {
+    const int64_t o = (int64_t) tgpig * args.ne00;
+    float m = -INFINITY;
+    for (int i = tpitg; i < args.ne00; i += ntg) {
+        m = max(m, logits[o + i]);
+    }
+    m = hs_tg_max(m, sh, sgitg, tiisg);
+    float s = 0.0f;
+    for (int i = tpitg; i < args.ne00; i += ntg) {
+        s += exp(logits[o + i] - m);
+    }
+    const float lse = m + log(hs_tg_sum(s, sh, sgitg, tiisg));
+    float a = 0.0f;
+    for (int i = tpitg; i < args.ne00; i += ntg) {
+        a += labels[o + i] * (logits[o + i] - lse);
+    }
+    a = hs_tg_sum(a, sh, sgitg, tiisg);
+    if (tpitg == 0) {
+        tmp[tgpig] = a;
+    }
+}
+
+// Pass 2: one threadgroup, dst = -sum(tmp) / nrows.
+kernel void kernel_cross_entropy_loss_sum_f32(
+        constant ggml_metal_kargs_hs_rows & args,
+        device const float * tmp,
+        device       float * dst,
+        threadgroup  float * sh [[threadgroup(0)]],
+        ushort tpitg[[thread_position_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort   ntg[[threads_per_threadgroup]]) {
+    float a = 0.0f;
+    for (int i = tpitg; i < args.nrows; i += ntg) {
+        a += tmp[i];
+    }
+    a = hs_tg_sum(a, sh, sgitg, tiisg);
+    if (tpitg == 0) {
+        dst[0] = -a / (float) args.nrows;
+    }
+}
+
+// CROSS_ENTROPY_LOSS_BACK: dst = (softmax(logits) - labels) * grad / nrows. src0 grad (scalar).
+kernel void kernel_cross_entropy_loss_back_f32(
+        constant ggml_metal_kargs_hs_rows & args,
+        device const float * grad,
+        device const float * logits,
+        device const float * labels,
+        device       float * dst,
+        threadgroup  float * sh [[threadgroup(0)]],
+        uint   tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_position_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort   ntg[[threads_per_threadgroup]]) {
+    const int64_t o = (int64_t) tgpig * args.ne00;
+    float m = -INFINITY;
+    for (int i = tpitg; i < args.ne00; i += ntg) {
+        m = max(m, logits[o + i]);
+    }
+    m = hs_tg_max(m, sh, sgitg, tiisg);
+    float s = 0.0f;
+    for (int i = tpitg; i < args.ne00; i += ntg) {
+        s += exp(logits[o + i] - m);
+    }
+    const float inv = 1.0f / hs_tg_sum(s, sh, sgitg, tiisg);
+    const float d   = grad[0] / (float) args.nrows;
+    for (int i = tpitg; i < args.ne00; i += ntg) {
+        dst[o + i] = (exp(logits[o + i] - m) * inv - labels[o + i]) * d;
+    }
+}
+
+// HOT-Step: GATED_DELTA_NET_BACK, a port of ggml-cuda/gated_delta_net_back.cu (read its header for
+// the method): one threadgroup per (head, sequence), S_v threads, scalar F32, no atomics. The
+// forward is replayed from s0 to keep the state at the start of every 64-token segment, then each
+// segment, last first, is replayed into a 64-token tape and walked backwards in three phases per
+// token (A rows, B columns, C rows) separated by barriers. Every sum has a fixed order (thread-
+// local loops, simd_sum, thread 0 adds the simdgroup partials in order), so two runs are
+// bit-identical. The scratch (snapshots, tape, G') lives past the packed result in dst's buffer,
+// reserved by ggml_metal_op_gated_delta_net_back_extra; the tape and G' are device memory that
+// other threads of the group read, hence the device-memory barriers.
+#define GDN_BACK_SEG 64
+
+// Replay tokens [t0, t1) for state column tid. init is the state before t0 (s0 [c][i] with stride 1
+// from this column when t0 is 0, else a snapshot [i][c], stride S); seg gets the state after each
+// token in [i][c] order.
+static inline void gdn_back_replay(
+        device const float * k, device const float * v, device const float * g, device const float * beta,
+        device const float * init, int64_t init_stride, device float * seg,
+        int t0, int t1, int S, int H, int T, int b, int h, int tid) {
+    const int64_t SS = (int64_t) S * S;
+    for (int t = t0; t < t1; ++t) {
+        const int64_t row = ((int64_t) b * T + t) * H + h;
+        device const float * k_t = k + row * S;
+        const float bt = beta[row];
+        const float gd = exp(g[row]);
+        device const float * sp = t == t0 ? init : seg + (int64_t) (t - t0 - 1) * SS + tid;
+        const int64_t si = t == t0 ? init_stride : S;
+        device float * sn = seg + (int64_t) (t - t0) * SS + tid;
+
+        float kv = 0.0f;
+        for (int i = 0; i < S; ++i) {
+            kv += sp[i * si] * k_t[i];
+        }
+        const float d = (v[row * S + tid] - gd * kv) * bt;
+        for (int i = 0; i < S; ++i) {
+            sn[(int64_t) i * S] = gd * sp[i * si] + k_t[i] * d;
+        }
+    }
+}
+
+#define GDN_BARRIER() threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup)
+
+kernel void kernel_gated_delta_net_back_f32(
+        constant ggml_metal_kargs_gated_delta_net_back & args,
+        device const float * q,
+        device const float * k,
+        device const float * v,
+        device const float * g,
+        device const float * beta,
+        device const float * s0,
+        device const float * dO,
+        device       float * out,
+        device       float * scratch_all,
+        threadgroup  float * smem [[threadgroup(0)]],
+        uint   tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_position_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    const int S = args.S, H = args.H, T = args.T, B = args.B;
+    const float scale = args.scale;
+    const int h   = tgpig % H;
+    const int b   = tgpig / H;
+    const int tid = tpitg;          // column c in the replay and phase B, row i in A and C
+
+    threadgroup float * s_k   = smem;
+    threadgroup float * s_do  = s_k  + S;
+    threadgroup float * s_dl  = s_do + S;
+    threadgroup float * s_dkv = s_dl + S;
+    threadgroup float * s_red = s_dkv + S;   // 2 floats per simdgroup
+
+    const int64_t SS = (int64_t) S * S;
+    const int64_t n  = (int64_t) S * H * T * B;
+    const int64_t m  = (int64_t) H * T * B;
+    device float * out_dq    = out;
+    device float * out_dk    = out_dq + n;
+    device float * out_dv    = out_dk + n;
+    device float * out_dg    = out_dv + n;
+    device float * out_dbeta = out_dg + m;
+
+    const int64_t bh = (int64_t) b * H + h;
+    device const float * s0_bh = s0 + bh * SS;   // [c * S + i]
+    const int nseg    = (T + GDN_BACK_SEG - 1) / GDN_BACK_SEG;
+    const int seg_len = T < GDN_BACK_SEG ? T : GDN_BACK_SEG;
+    device float * snap = scratch_all + bh * (nseg - 1 + seg_len + 1) * SS;   // snapshot j - 1: state before token j * SEG, [i * S + c]
+    device float * tape = snap + (int64_t) (nseg - 1) * SS;                   // [t - t0][i * S + c]
+    device float * G    = tape + (int64_t) seg_len * SS;                      // [i * S + c]
+
+    // 1. snapshots: replay every segment but the last through the tape and keep its final state
+    for (int j = 0; j + 1 < nseg; ++j) {
+        device const float * init = j == 0 ? s0_bh + (int64_t) tid * S : snap + (int64_t) (j - 1) * SS + tid;
+        gdn_back_replay(k, v, g, beta, init, j == 0 ? 1 : S, tape, j * GDN_BACK_SEG, (j + 1) * GDN_BACK_SEG, S, H, T, b, h, tid);
+        device const float * last = tape + (int64_t) (GDN_BACK_SEG - 1) * SS + tid;
+        device float * dst = snap + (int64_t) j * SS + tid;
+        for (int i = 0; i < S; ++i) {
+            dst[(int64_t) i * S] = last[(int64_t) i * S];
+        }
+    }
+
+    // G' = 0 (thread i zeroes row i)
+    for (int c = 0; c < S; ++c) {
+        G[(int64_t) tid * S + c] = 0.0f;
+    }
+
+    const int nsg = S / 32;
+
+    // 2. reverse walk
+    for (int j = nseg - 1; j >= 0; --j) {
+        const int t0 = j * GDN_BACK_SEG;
+        const int t1 = t0 + GDN_BACK_SEG < T ? t0 + GDN_BACK_SEG : T;
+
+        GDN_BARRIER();   // the previous segment's walk is done with the tape
+        device const float * init = j == 0 ? s0_bh + (int64_t) tid * S : snap + (int64_t) (j - 1) * SS + tid;
+        gdn_back_replay(k, v, g, beta, init, j == 0 ? 1 : S, tape, t0, t1, S, H, T, b, h, tid);
+        GDN_BARRIER();   // phases A and C read other threads' columns of the tape
+
+        for (int t = t1 - 1; t >= t0; --t) {
+            const int64_t row = ((int64_t) b * T + t) * H + h;
+            const float bt = beta[row];
+            const float gd = exp(g[row]);
+            device const float * sa = tape + (int64_t) (t - t0) * SS;   // S' [i * S + c]
+            const bool first = t == 0;
+            // S: s0 [c * S + i] for the first token, else the snapshot or the previous tape entry, [i * S + c]
+            device const float * sp = first ? s0_bh : t == t0 ? snap + (int64_t) (j - 1) * SS : tape + (int64_t) (t - t0 - 1) * SS;
+
+            s_k[tid]  = k[row * S + tid];
+            s_do[tid] = dO[row * S + tid];
+            const float q_i = q[row * S + tid];
+            GDN_BARRIER();
+
+            // A: G'[i][c] += scale q[i] dO[c]; dq[i] = scale sum_c S'[i][c] dO[c]
+            {
+                float acc = 0.0f;
+                device float * Gi = G + (int64_t) tid * S;
+                device const float * sai = sa + (int64_t) tid * S;
+                for (int c = 0; c < S; ++c) {
+                    acc   += sai[c] * s_do[c];
+                    Gi[c] += scale * q_i * s_do[c];
+                }
+                out_dq[row * S + tid] = scale * acc;
+            }
+            GDN_BARRIER();
+
+            // B: column c = tid
+            float dbeta_c, dg_c;
+            {
+                float a = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (int i = 0; i < S; ++i) {
+                    const float sv  = first ? sp[(int64_t) tid * S + i] : sp[(int64_t) i * S + tid];
+                    const float gic = G[(int64_t) i * S + tid];
+                    a  += sv * s_k[i];
+                    a2 += s_k[i] * gic;
+                    a3 += gic * sv;
+                }
+                const float r = v[row * S + tid] - gd * a;
+                s_dl[tid]  = bt * r;
+                s_dkv[tid] = -bt * gd * a2;
+                out_dv[row * S + tid] = bt * a2;
+                dbeta_c = a2 * r;
+                dg_c    = a3 - bt * a2 * a;
+            }
+            dbeta_c = simd_sum(dbeta_c);
+            dg_c    = simd_sum(dg_c);
+            if (tiisg == 0) {
+                s_red[2 * sgitg]     = dbeta_c;
+                s_red[2 * sgitg + 1] = dg_c;
+            }
+            GDN_BARRIER();   // also publishes s_dl and s_dkv
+            if (tid == 0) {
+                float db = 0.0f, dg = 0.0f;
+                for (int w = 0; w < nsg; ++w) {
+                    db += s_red[2 * w];
+                    dg += s_red[2 * w + 1];
+                }
+                out_dbeta[row] = db;
+                out_dg[row]    = gd * dg;
+            }
+
+            // C: row i = tid. dk[i] = sum_c G'[i][c] d[c] + S[i][c] dkv[c]; G' -> previous token
+            {
+                float acc = 0.0f;
+                const float k_i = s_k[tid];
+                device float * Gi = G + (int64_t) tid * S;
+                for (int c = 0; c < S; ++c) {
+                    const float sv  = first ? sp[(int64_t) c * S + tid] : sp[(int64_t) tid * S + c];
+                    const float gic = Gi[c];
+                    acc  += gic * s_dl[c] + sv * s_dkv[c];
+                    Gi[c] = gd * gic + k_i * s_dkv[c];
+                }
+                out_dk[row * S + tid] = acc;
+            }
+            GDN_BARRIER();   // s_k, s_do, s_red and G' are rewritten by the next token
+        }
+    }
+}
+#undef GDN_BARRIER
+#undef GDN_BACK_SEG

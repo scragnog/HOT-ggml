@@ -261,6 +261,14 @@ if (NOT GGML_BACKEND_DL)
     target_link_libraries(${TEST_TARGET} PRIVATE ggml)
 
     #
+    # test-hot-loss-softmax-back (HOT-Step): SOFT_MAX_BACK and CROSS_ENTROPY_LOSS(_BACK) against a
+    # float64 reference on a chosen backend; not registered with ctest (it takes --backend)
+
+    set(TEST_TARGET test-hot-loss-softmax-back)
+    add_executable(${TEST_TARGET} ${TEST_TARGET}.cpp)
+    target_link_libraries(${TEST_TARGET} PRIVATE ggml)
+
+    #
     # test-roll
 
     set(TEST_TARGET test-roll)

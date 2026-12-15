@@ -2161,6 +2161,33 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_OPT_STEP_ADAMW:
         case GGML_OP_OPT_STEP_SGD:
             return has_simdgroup_reduction;
+        case GGML_OP_SOFT_MAX_BACK:
+        case GGML_OP_CROSS_ENTROPY_LOSS:
+        case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
+            {
+                // HOT-Step: F32, every tensor contiguous (the CPU reference asserts the same);
+                // SOFT_MAX_BACK without ALiBi, as on CPU and CUDA
+                float max_bias = 0.0f;
+                if (op->op == GGML_OP_SOFT_MAX_BACK) {
+                    memcpy(&max_bias, (const float *) op->op_params + 1, sizeof(float));
+                }
+                bool ok = has_simdgroup_reduction && max_bias == 0.0f && op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
+                for (int i = 0; i < GGML_MAX_SRC && op->src[i]; ++i) {
+                    ok = ok && op->src[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[i]);
+                }
+                return ok;
+            }
+        case GGML_OP_GATED_DELTA_NET_BACK:
+            {
+                // HOT-Step: same limits as the CUDA kernel: F32, contiguous, scalar gate, S_v a
+                // multiple of the SIMD width (one thread per state column) up to 1024
+                bool ok = has_simdgroup_reduction && op->type == GGML_TYPE_F32 && op->src[3]->ne[0] == 1 &&
+                          op->src[2]->ne[0] % 32 == 0 && op->src[2]->ne[0] <= 1024;
+                for (int i = 0; i < 7; ++i) {
+                    ok = ok && op->src[i] && op->src[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[i]);
+                }
+                return ok;
+            }
         default:
             return false;
     }

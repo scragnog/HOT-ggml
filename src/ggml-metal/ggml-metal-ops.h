@@ -100,6 +100,13 @@ int ggml_metal_op_flash_attn_train_back (ggml_metal_op_t ctx, int idx);
 size_t ggml_metal_op_flash_attn_train_back_extra_delta(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_train_back_extra_dsw  (const struct ggml_tensor * op);
 size_t ggml_metal_op_convrot8_extra(const struct ggml_tensor * op);
+size_t ggml_metal_op_cross_entropy_loss_extra    (const struct ggml_tensor * op);   // HOT-Step: per-row partials
+size_t ggml_metal_op_gated_delta_net_back_extra  (const struct ggml_tensor * op);   // HOT-Step: snapshots, tape, G'
+
+int ggml_metal_op_soft_max_back          (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_cross_entropy_loss     (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_cross_entropy_loss_back(ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_gated_delta_net_back   (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_rope              (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_im2col            (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_conv_2d           (ggml_metal_op_t ctx, int idx);
