@@ -16,6 +16,7 @@
 #include <ggml-cpp.h>
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -264,7 +265,14 @@ int main(int argc, char ** argv) {
         const bool same = d.packed.size() == d2.packed.size() && d.packed.size() == d1.packed.size() &&
                           !memcmp(d.packed.data(), d2.packed.data(), d.packed.size() * sizeof(float)) &&
                           !memcmp(d.packed.data(), d1.packed.data(), d.packed.size() * sizeof(float));
-        printf("  bit-identical across 2 runs and 1 vs %d threads: %s\n", threads, same ? "yes" : "NO");
+        // FNV-1a over the packed bits: diff this line between two builds of the kernel to compare them bit for bit
+        uint64_t hash = 14695981039346656037ull;
+        for (float x : d.packed) {
+            uint32_t u;
+            memcpy(&u, &x, 4);
+            for (int s = 0; s < 32; s += 8) hash = (hash ^ ((u >> s) & 0xff)) * 1099511628211ull;
+        }
+        printf("  bit-identical across 2 runs and 1 vs %d threads: %s, packed hash %016llx\n", threads, same ? "yes" : "NO", (unsigned long long) hash);
         g_ok = g_ok && same;
 
         if (!ggml_backend_is_cpu(be)) {
@@ -308,7 +316,36 @@ int main(int argc, char ** argv) {
             run_out c = run_direct(f, cpu, false), d = run_direct(f, be, false);
             const std::vector<double> ref(c.packed.begin(), c.packed.end());
             check("many-seq", "packed", d.packed.data(), ref);
-
+        }
+        // a scan whose full state tape (4100 x 1 MiB x 16 heads, about 4 GiB) the v1 kernel refused, and whose last
+        // 64-token segment is short; q and k are unit vectors, so the state stays bounded
+        fixture l;
+        l.S = 128; l.H = 16; l.T = 4100; l.B = 1;
+        const size_t ln = l.S * l.H * l.T, lm = l.H * l.T;
+        const size_t lsz[7] = { ln, ln, ln, lm, lm, (size_t) (l.S * l.S * l.H), ln };
+        for (int i = 0; i < 7; ++i) {
+            l.a[i].resize(lsz[i]);
+            for (auto & e : l.a[i]) {
+                x = x * 1664525u + 1013904223u;
+                e = ((x >> 8) & 0xffff) / 65536.0 - 0.5;
+            }
+        }
+        for (int i : { Q, K }) {
+            for (size_t r = 0; r < lm; ++r) {
+                double nrm = 0;
+                for (int c = 0; c < l.S; ++c) nrm += l.a[i][r * l.S + c] * l.a[i][r * l.S + c];
+                for (int c = 0; c < l.S; ++c) l.a[i][r * l.S + c] /= std::sqrt(nrm);
+            }
+        }
+        for (auto & e : l.a[G]) e = -0.1 * std::fabs(e);
+        for (auto & e : l.a[BETA]) e += 0.5;
+        if (backend_supports(l, be)) {
+            run_out c = run_direct(l, cpu, false), d = run_direct(l, be, false);
+            const std::vector<double> ref(c.packed.begin(), c.packed.end());
+            check("long-scan", "packed", d.packed.data(), ref);
+        } else {
+            printf("long-scan: backend does not support the op, FAIL\n");
+            g_ok = false;
         }
     }
     if (ran == 0) {

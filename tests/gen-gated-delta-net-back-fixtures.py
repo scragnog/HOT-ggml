@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Float64 PyTorch fixtures for test-gated-delta-net-back (HOT-Step).
 
-Usage: gen-gated-delta-net-back-fixtures.py OUTDIR [--quick]
+Usage: gen-gated-delta-net-back-fixtures.py OUTDIR [--quick | --long]
 
 The reference is the plain recurrence of GGML_OP_GATED_DELTA_NET (scalar gate) in float64,
 differentiated by torch autograd, so it shares no derivation with the C kernel. Inputs are
@@ -72,9 +72,12 @@ def write(path, S, H, T, B, arrays):
 def main():
     out = sys.argv[1]
     quick = '--quick' in sys.argv
+    long = '--long' in sys.argv   # only the long-scan case: 8192 tokens, a few heads (float64 autograd keeps every state)
     os.makedirs(out, exist_ok=True)
     cases = [(16, 3, 11, 2), (128, 16, 1, 1), (128, 16, 7, 1)] if quick else \
             [(16, 3, 11, 2), (128, 16, 1, 1), (128, 16, 7, 1), (128, 16, 64, 1), (128, 16, 300, 1)]
+    if long:
+        cases = [(128, 2, 8192, 1)]
     for n, (S, H, T, B) in enumerate(cases):
         inp = make_case(S, H, T, B, 1000 + n)
         ref = reference(*inp)
