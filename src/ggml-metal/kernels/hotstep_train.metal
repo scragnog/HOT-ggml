@@ -4148,10 +4148,12 @@ kernel void kernel_cross_entropy_loss_rows_f32(
     for (int i = tpitg; i < args.ne00; i += ntg) {
         s += exp(logits[o + i] - m);
     }
-    const float lse = m + log(hs_tg_sum(s, sh, sgitg, tiisg));
+    // (logit - max) - log(sum), not logit - (max + log(sum)): at a large common offset the
+    // second form rounds the normalizer away (logits [2^24, 2^24] gave 0, not log 2)
+    const float ls = log(hs_tg_sum(s, sh, sgitg, tiisg));
     float a = 0.0f;
     for (int i = tpitg; i < args.ne00; i += ntg) {
-        a += labels[o + i] * (logits[o + i] - lse);
+        a += labels[o + i] * ((logits[o + i] - m) - ls);
     }
     a = hs_tg_sum(a, sh, sgitg, tiisg);
     if (tpitg == 0) {

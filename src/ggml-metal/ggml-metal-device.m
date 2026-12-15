@@ -1571,6 +1571,21 @@ static bool ggml_metal_supports_mul_mat_op(
     return mm_path;
 }
 
+// HOT-Step: the training kernels in kernels/hotstep_train.metal reduce through 32 slots, one per
+// 32-lane simdgroup, so they need a 32-wide pipeline; nth_min is the threads a dispatch needs.
+// The pipeline is compiled once and cached by the library.
+static bool ggml_metal_hs_pipeline_ok(ggml_metal_device_t dev, const char * name, int nth_min) {
+    if (!dev->library) {
+        return false;
+    }
+    struct ggml_metal_pipeline_with_params p = ggml_metal_library_get_pipeline(dev->library, name);
+    if (!p.pipeline) {
+        p = ggml_metal_library_compile_pipeline(dev->library, name, name, nil);
+    }
+    return p.pipeline && p.pipeline->obj.threadExecutionWidth == 32 &&
+           (int) p.pipeline->obj.maxTotalThreadsPerThreadgroup >= nth_min;
+}
+
 bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op) {
     const bool has_simdgroup_mm        = dev->props.has_simdgroup_mm;
     const bool has_simdgroup_reduction = dev->props.has_simdgroup_reduction;
@@ -2175,7 +2190,17 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 for (int i = 0; i < GGML_MAX_SRC && op->src[i]; ++i) {
                     ok = ok && op->src[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[i]);
                 }
-                return ok;
+                if (!ok) {
+                    return false;
+                }
+                if (op->op == GGML_OP_SOFT_MAX_BACK) {
+                    return ggml_metal_hs_pipeline_ok(dev, "kernel_soft_max_back_f32", 32);
+                }
+                if (op->op == GGML_OP_CROSS_ENTROPY_LOSS_BACK) {
+                    return ggml_metal_hs_pipeline_ok(dev, "kernel_cross_entropy_loss_back_f32", 32);
+                }
+                return ggml_metal_hs_pipeline_ok(dev, "kernel_cross_entropy_loss_rows_f32", 32) &&
+                       ggml_metal_hs_pipeline_ok(dev, "kernel_cross_entropy_loss_sum_f32", 32);
             }
         case GGML_OP_GATED_DELTA_NET_BACK:
             {
@@ -2186,7 +2211,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 for (int i = 0; i < 7; ++i) {
                     ok = ok && op->src[i] && op->src[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[i]);
                 }
-                return ok;
+                // one threadgroup of S_v threads, so the pipeline must take S_v of them
+                return ok && ggml_metal_hs_pipeline_ok(dev, "kernel_gated_delta_net_back_f32", (int) op->src[2]->ne[0]);
             }
         default:
             return false;

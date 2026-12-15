@@ -93,10 +93,11 @@ static std::vector<float> run(ggml_backend_t be, kind k, int64_t nc, int64_t nr,
 
 // logits spread over about [-amp/2, amp/2); labels one-hot (hard) or the top 8 of a random row
 // with weights summing to 1 (soft), as the trainer's --soft
-static void make_ce(int64_t nc, int64_t rows, float amp, bool soft, std::vector<float> & logits, std::vector<float> & labels) {
+static void make_ce(int64_t nc, int64_t rows, float amp, bool soft, std::vector<float> & logits, std::vector<float> & labels,
+                    float offset = 0.0f) {
     logits.resize(nc * rows);
     labels.assign(nc * rows, 0.0f);
-    for (auto & x : logits) x = amp * urand();
+    for (auto & x : logits) x = offset + amp * urand();
     for (int64_t r = 0; r < rows; ++r) {
         const int ntop = soft ? 8 : 1;
         float wsum = 0;
@@ -165,12 +166,15 @@ int main(int argc, char ** argv) {
         twice(what, be, SMB, c.nc, c.nr, c.n2, c.scale, { dy, y }, ref);
     }
 
-    // CROSS_ENTROPY_LOSS(_BACK): the trainer's head (32,768 music tokens + 2 stops) over a window
-    struct { int64_t nc, nr; float amp; bool soft; float grad; } ce[] = {
-        { 32770, 512, 24.0f, false, 1.0f }, { 32770, 512, 24.0f, true, 1.0f }, { 32770, 7, 60.0f, false, 0.7f }, { 333, 1000, 8.0f, true, 1.0f }, { 5, 3, 4.0f, false, 2.0f } };
+    // CROSS_ENTROPY_LOSS(_BACK): the trainer's head (32,768 music tokens + 2 stops) over a window,
+    // then logits on a large common offset (the last: two equal logits at 2^24, loss log 2)
+    struct { int64_t nc, nr; float amp; bool soft; float grad; float offset; } ce[] = {
+        { 32770, 512, 24.0f, false, 1.0f, 0.0f }, { 32770, 512, 24.0f, true, 1.0f, 0.0f }, { 32770, 7, 60.0f, false, 0.7f, 0.0f },
+        { 333, 1000, 8.0f, true, 1.0f, 0.0f }, { 5, 3, 4.0f, false, 2.0f, 0.0f },
+        { 32770, 16, 24.0f, true, 1.0f, 1.0e6f }, { 1000, 64, 8.0f, false, 1.0f, 16777216.0f }, { 2, 1, 0.0f, false, 1.0f, 16777216.0f } };
     for (auto & c : ce) {
         std::vector<float> logits, labels;
-        make_ce(c.nc, c.nr, c.amp, c.soft, logits, labels);
+        make_ce(c.nc, c.nr, c.amp, c.soft, logits, labels, c.offset);
         std::vector<double> back(c.nc * c.nr), p;
         double loss = 0;
         for (int64_t r = 0; r < c.nr; ++r) {
@@ -183,7 +187,7 @@ int main(int argc, char ** argv) {
             }
         }
         char what[128];
-        snprintf(what, sizeof(what), "cross_entropy_loss %lldx%lld %s", (long long) c.nc, (long long) c.nr, c.soft ? "soft" : "hard");
+        snprintf(what, sizeof(what), "cross_entropy_loss %lldx%lld %s offset %g", (long long) c.nc, (long long) c.nr, c.soft ? "soft" : "hard", c.offset);
         twice(what, be, CE, c.nc, c.nr, 1, 1.0f, { logits, labels }, { -loss / (double) c.nr });
         snprintf(what, sizeof(what), "cross_entropy_loss_back %lldx%lld %s grad %g", (long long) c.nc, (long long) c.nr, c.soft ? "soft" : "hard", c.grad);
         twice(what, be, CEB, c.nc, c.nr, 1, 1.0f, { { c.grad }, logits, labels }, back);
