@@ -3438,7 +3438,15 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
             return n_fuse;
         }
 
-        auto pipeline = ggml_metal_library_get_pipeline_mul_mm(lib, op, round_epilogue);
+        // HOT-Step: in training graphs an F32 x F32 GEMM keeps its tiles in float; the half tiles lose
+        // small backward gradients (HOTSTEP-1584: Flash LM gate 3 cosine 0.991 -> 0.99998). Inference
+        // graphs keep the half kernel. GGML_METAL_MM_F32_HALF=1 restores it in training too.
+        static const bool f32_half = getenv("GGML_METAL_MM_F32_HALF") != nullptr;
+        const bool f32_storage = !f32_half && ctx->is_train_graph() && !props_dev->has_tensor &&
+                                 op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
+
+        auto pipeline = ggml_metal_library_get_pipeline_mul_mm(lib, op, round_epilogue, f32_storage);
+        GGML_ASSERT(pipeline.smem <= props_dev->max_theadgroup_memory_size);
 
         ggml_metal_kargs_mul_mm args = {
             /*.ne00 =*/ ne00,
