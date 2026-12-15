@@ -1574,8 +1574,11 @@ static bool ggml_metal_supports_mul_mat_op(
 // HOT-Step: the training kernels in kernels/hotstep_train.metal reduce through 32 slots, one per
 // 32-lane simdgroup, so they need a 32-wide pipeline; nth_min is the threads a dispatch needs.
 // The pipeline is compiled once and cached by the library.
+// Not offered on tensor-API GPUs: there the training GEMMs still narrow F32 to half (the
+// float-tile mul_mm is built only without the tensor API) and parity is unverified, so the
+// Flash trainer's supports_op probe refuses rather than train on lossy gradients.
 static bool ggml_metal_hs_pipeline_ok(ggml_metal_device_t dev, const char * name, int nth_min) {
-    if (!dev->library) {
+    if (!dev->library || dev->props.has_tensor) {
         return false;
     }
     struct ggml_metal_pipeline_with_params p = ggml_metal_library_get_pipeline(dev->library, name);
