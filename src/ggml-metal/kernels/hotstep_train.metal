@@ -4150,7 +4150,7 @@ kernel void kernel_cross_entropy_loss_rows_f32(
     }
     // sum(y (x - max)) - log(sum) sum(y), not sum(y (x - (max + log(sum)))): at a large common
     // offset max + log(sum) rounds the normalizer away (logits [2^24, 2^24] gave 0, not log 2).
-    // Written per element as (x - max) - log(sum), fast math (the library default) reassociated
+    // Written per element as (x - max) - log(sum), fast math (the library default) likely reassociated
     // it back, so the two sums are reduced apart and the normalizer applied once per row.
     const float ls = log(hs_tg_sum(s, sh, sgitg, tiisg));
     float a = 0.0f, w = 0.0f;
