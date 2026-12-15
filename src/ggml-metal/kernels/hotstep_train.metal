@@ -4148,14 +4148,19 @@ kernel void kernel_cross_entropy_loss_rows_f32(
     for (int i = tpitg; i < args.ne00; i += ntg) {
         s += exp(logits[o + i] - m);
     }
-    // (logit - max) - log(sum), not logit - (max + log(sum)): at a large common offset the
-    // second form rounds the normalizer away (logits [2^24, 2^24] gave 0, not log 2)
+    // sum(y (x - max)) - log(sum) sum(y), not sum(y (x - (max + log(sum)))): at a large common
+    // offset max + log(sum) rounds the normalizer away (logits [2^24, 2^24] gave 0, not log 2).
+    // Written per element as (x - max) - log(sum), fast math (the library default) reassociated
+    // it back, so the two sums are reduced apart and the normalizer applied once per row.
     const float ls = log(hs_tg_sum(s, sh, sgitg, tiisg));
-    float a = 0.0f;
+    float a = 0.0f, w = 0.0f;
     for (int i = tpitg; i < args.ne00; i += ntg) {
-        a += labels[o + i] * ((logits[o + i] - m) - ls);
+        a += labels[o + i] * (logits[o + i] - m);
+        w += labels[o + i];
     }
     a = hs_tg_sum(a, sh, sgitg, tiisg);
+    w = hs_tg_sum(w, sh, sgitg, tiisg);
+    a = a - ls * w;
     if (tpitg == 0) {
         tmp[tgpig] = a;
     }
